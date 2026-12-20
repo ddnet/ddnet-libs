@@ -93,10 +93,15 @@ struct lws_fops_index {
 };
 
 struct lws_plat_file_ops {
-	lws_fop_fd_t (*LWS_FOP_OPEN)(const struct lws_plat_file_ops *fops,
+	lws_fop_fd_t (*LWS_FOP_OPEN)(const struct lws_plat_file_ops *fops_own,
+				     const struct lws_plat_file_ops *fops,
 				     const char *filename, const char *vpath,
 				     lws_fop_flags_t *flags);
 	/**< Open file (always binary access if plat supports it)
+	 * fops_own is the fops this was called through.  fops is the base
+	 * fops the open can use to find files to process as present as its own,
+	 * like the zip fops does.
+	 *
 	 * vpath may be NULL, or if the fops understands it, the point at which
 	 * the filename's virtual part starts.
 	 * *flags & LWS_FOP_FLAGS_MASK should be set to O_RDONLY or O_RDWR.
@@ -112,16 +117,27 @@ struct lws_plat_file_ops {
 	/**< seek from current position */
 	int (*LWS_FOP_READ)(lws_fop_fd_t fop_fd, lws_filepos_t *amount,
 			    uint8_t *buf, lws_filepos_t len);
-	/**< Read from file, on exit *amount is set to amount actually read */
+	/**< Read from file.  Returns 0 on success with *amount set to the
+	 * bytes actually read (0 only at end of file), or < 0 on failure with
+	 * *amount set to 0.  Callers treat 0 with *amount == 0 as EOF, so an
+	 * implementation must never report a failure as a 0-byte success.
+	 * *amount must never exceed len: callers use it directly as the count
+	 * of valid bytes in buf and will read past the buffer if it does. */
 	int (*LWS_FOP_WRITE)(lws_fop_fd_t fop_fd, lws_filepos_t *amount,
 			     uint8_t *buf, lws_filepos_t len);
-	/**< Write to file, on exit *amount is set to amount actually written */
+	/**< Write to file, on exit *amount is set to amount actually written.
+	 * *amount must never exceed len. */
 
 	struct lws_fops_index fi[3];
 	/**< vfs path signatures implying use of this fops */
 
 	const struct lws_plat_file_ops *next;
-	/**< NULL or next fops in list */
+	/**< NULL or next fops in list... eg copy static fops def to heap
+	 * and modify copy at runtime */
+
+	struct lws_context		*cx;
+	/**< the lws_context...  eg copy static fops def to heap
+	 * and modify copy at runtime */
 
 	/* Add new things just above here ---^
 	 * This is part of the ABI, don't needlessly break compatibility */
@@ -212,41 +228,73 @@ lws_vfs_file_close(lws_fop_fd_t *fop_fd)
  * lws_plat_file_seek_cur() - close file
  *
  *
- * \param fop_fd: file handle
+ * \param fop_fd: file handle, may be NULL
  * \param offset: position to seek to
+ *
+ * Returns the new position, or < 0 for failure (including a NULL \p fop_fd).
  */
 static LWS_INLINE lws_fileofs_t
 lws_vfs_file_seek_cur(lws_fop_fd_t fop_fd, lws_fileofs_t offset)
 {
+	if (!fop_fd || !fop_fd->fops)
+		return -1;
+
 	return fop_fd->fops->LWS_FOP_SEEK_CUR(fop_fd, offset);
 }
 /**
  * lws_plat_file_read() - read from file
  *
- * \param fop_fd: file handle
+ * \param fop_fd: file handle, may be NULL
  * \param amount: how much to read (rewritten by call)
  * \param buf: buffer to write to
  * \param len: max length
+ *
+ * Returns 0 on success with \p *amount set to the bytes read, or < 0 on
+ * failure (including a NULL \p fop_fd).  \p *amount is clamped to \p len on
+ * the way out, so a fops that overshoots cannot make the caller consume bytes
+ * past the end of \p buf.
  */
 static LWS_INLINE int LWS_WARN_UNUSED_RESULT
 lws_vfs_file_read(lws_fop_fd_t fop_fd, lws_filepos_t *amount,
 		   uint8_t *buf, lws_filepos_t len)
 {
-	return fop_fd->fops->LWS_FOP_READ(fop_fd, amount, buf, len);
+	int n;
+
+	if (!fop_fd || !fop_fd->fops)
+		return -1;
+
+	n = fop_fd->fops->LWS_FOP_READ(fop_fd, amount, buf, len);
+	if (n >= 0 && *amount > len)
+		*amount = len;
+
+	return n;
 }
 /**
  * lws_plat_file_write() - write from file
  *
- * \param fop_fd: file handle
+ * \param fop_fd: file handle, may be NULL
  * \param amount: how much to write (rewritten by call)
  * \param buf: buffer to read from
  * \param len: max length
+ *
+ * Returns 0 on success with \p *amount set to the bytes written, or < 0 on
+ * failure (including a NULL \p fop_fd).  \p *amount is clamped to \p len on
+ * the way out.
  */
 static LWS_INLINE int LWS_WARN_UNUSED_RESULT
 lws_vfs_file_write(lws_fop_fd_t fop_fd, lws_filepos_t *amount,
 		    uint8_t *buf, lws_filepos_t len)
 {
-	return fop_fd->fops->LWS_FOP_WRITE(fop_fd, amount, buf, len);
+	int n;
+
+	if (!fop_fd || !fop_fd->fops)
+		return -1;
+
+	n = fop_fd->fops->LWS_FOP_WRITE(fop_fd, amount, buf, len);
+	if (n >= 0 && *amount > len)
+		*amount = len;
+
+	return n;
 }
 
 /* these are the platform file operations implementations... they can
@@ -254,7 +302,8 @@ lws_vfs_file_write(lws_fop_fd_t fop_fd, lws_filepos_t *amount,
  */
 
 LWS_VISIBLE LWS_EXTERN lws_fop_fd_t
-_lws_plat_file_open(const struct lws_plat_file_ops *fops, const char *filename,
+_lws_plat_file_open(const struct lws_plat_file_ops *fops_own,
+		    const struct lws_plat_file_ops *fops, const char *filename,
 		    const char *vpath, lws_fop_flags_t *flags);
 LWS_VISIBLE LWS_EXTERN int
 _lws_plat_file_close(lws_fop_fd_t *fop_fd);

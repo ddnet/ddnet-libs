@@ -42,12 +42,18 @@
  * All management structures exist inside the allocated buffer.
  */
 
+enum {
+	LWS_DSHFLAG_ENABLE_COALESCE			= (1u << 24),
+	LWS_DSHFLAG_ENABLE_SPLIT			= (1u << 25),
+};
+
 /**
  * lws_dsh_create() - Allocate a DSH buffer
  *
  * \param owner: the owning list this dsh belongs on, or NULL if standalone
  * \param buffer_size: the allocation in bytes
- * \param count_kinds: how many separately-tracked fifos use the buffer
+ * \param count_kinds: how many separately-tracked fifos use the buffer, or-ed
+ *			with optional LWS_DSHFLAGs
  *
  * This makes a single heap allocation that includes internal tracking objects
  * in the buffer.  Sub-allocated objects are bound to a "kind" index and
@@ -64,6 +70,9 @@
  */
 LWS_VISIBLE LWS_EXTERN struct lws_dsh *
 lws_dsh_create(lws_dll2_owner_t *owner, size_t buffer_size, int count_kinds);
+
+LWS_VISIBLE LWS_EXTERN void
+lws_dsh_empty(struct lws_dsh *dsh);
 
 /**
  * lws_dsh_destroy() - Destroy a DSH buffer
@@ -115,8 +124,45 @@ lws_dsh_alloc_tail(struct lws_dsh *dsh, int kind, const void *src1,
 LWS_VISIBLE LWS_EXTERN void
 lws_dsh_free(void **obj);
 
+/**
+ * lws_dsh_consume() - partially consume a dsh
+ *
+ * \param dsh: the dsh
+ * \param kind: the kind of allocation (0 +)
+ * \param len: length to consume
+ *
+ * Consume part of a dsh object.
+ */
+LWS_VISIBLE LWS_EXTERN void
+lws_dsh_consume(struct lws_dsh *dsh, int kind, size_t len);
+
 LWS_VISIBLE LWS_EXTERN size_t
 lws_dsh_get_size(struct lws_dsh *dsh, int kind);
+
+/**
+ * lws_dsh_set_kind_flags() - set the LWS_DSHFLAGs for one kind
+ *
+ * \param dsh: the dsh
+ * \param kind: the kind of allocation (0 +)
+ * \param flags: the LWS_DSHFLAGs that apply to allocations of \p kind
+ *
+ * The LWS_DSHFLAGs given to lws_dsh_create() apply to every kind.  They suit
+ * a kind whose objects are only ever consumed as a stream of bytes: with
+ * LWS_DSHFLAG_ENABLE_COALESCE, lws_dsh_alloc_tail() may append to the
+ * existing tail object of the kind instead of making a new object, and with
+ * LWS_DSHFLAG_ENABLE_SPLIT and a nonzero splitat, it cuts an allocation into
+ * several objects of up to splitat bytes.
+ *
+ * A kind whose objects are records, eg, each starting with a header that
+ * describes it, must have one object per allocation: use this to give it
+ * flags of 0, or whatever subset of LWS_DSHFLAGs suits it.  The flags apply
+ * to later allocations, and survive lws_dsh_empty().
+ *
+ * Returns 0 if OK, or nonzero if \p kind is out of range for the dsh or
+ * \p flags has bits that are not LWS_DSHFLAGs.
+ */
+LWS_VISIBLE LWS_EXTERN int
+lws_dsh_set_kind_flags(struct lws_dsh *dsh, int kind, uint32_t flags);
 
 /**
  * lws_dsh_get_head() - get the head allocation inside the dsh
@@ -142,7 +188,12 @@ lws_dsh_get_head(struct lws_dsh *dsh, int kind, void **obj, size_t *size);
  * \param dsh: the dsh to dump
  * \param desc: text that appears at the top of the dump
  *
- * Useful information for debugging lws_dsh
+ * Useful information for debugging lws_dsh.  In builds without _DEBUG, or
+ * with LWS_WITH_NO_LOGS, it is not in the library and compiles to nothing.
  */
+#if defined(_DEBUG) && !defined(LWS_WITH_NO_LOGS)
 LWS_VISIBLE LWS_EXTERN void
 lws_dsh_describe(struct lws_dsh *dsh, const char *desc);
+#else
+#define lws_dsh_describe(_d, _desc)
+#endif

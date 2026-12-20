@@ -34,8 +34,15 @@
 ///@{
 
 #if defined(LWS_WITH_MBEDTLS)
+#if !defined(LWS_HAVE_MBEDTLS_V4)
 #include <mbedtls/aes.h>
 #include <mbedtls/gcm.h>
+#else
+#include <psa/crypto.h>
+#endif
+#endif
+#if defined(LWS_WITH_OPENHITLS)
+#include <crypt_eal_cipher.h>
 #endif
 
 enum enum_aes_modes {
@@ -67,6 +74,7 @@ enum enum_aes_padding {
 
 struct lws_genaes_ctx {
 #if defined(LWS_WITH_MBEDTLS)
+#if !defined(LWS_HAVE_MBEDTLS_V4)
 	union {
 		mbedtls_aes_context ctx;
 #if defined(MBEDTLS_CIPHER_MODE_XTS)
@@ -74,6 +82,39 @@ struct lws_genaes_ctx {
 #endif
 		mbedtls_gcm_context ctx_gcm;
 	} u;
+#else
+	psa_key_id_t key_id;
+	psa_algorithm_t alg;
+	psa_cipher_operation_t cipher_ctx;
+	psa_aead_operation_t aead_ctx;
+#endif
+#elif defined(LWS_WITH_SCHANNEL)
+	struct {
+		void *hAlg;
+		void *hKey;
+		void *pbMacContext;
+		size_t cbMacContext;
+		void *pbNonce;
+		size_t cbNonce;
+		void *pbTag;
+		size_t cbTag;
+		void *pbAuthData;
+		size_t cbAuthData;
+		unsigned char iv[LWS_AES_CBC_BLOCKLEN]; /* Internal IV buffer for chaining */
+	} u;
+#elif defined(LWS_WITH_GNUTLS)
+	gnutls_cipher_hd_t ctx;
+	int gnutls_gcm_initialized;
+#elif defined(LWS_WITH_BEARSSL)
+	union {
+		br_aes_ct_cbcenc_keys cbcenc;
+		br_aes_ct_cbcdec_keys cbcdec;
+		br_aes_ct_ctr_keys ctr;		/* GCM's underlying CTR */
+		br_aes_ct_ctrcbc_keys ctrcbc;	/* CTR mode */
+	} u;
+	br_gcm_context gcm;
+#elif defined(LWS_WITH_OPENHITLS)
+	CRYPT_EAL_CipherCtx *ctx;
 #else
 	EVP_CIPHER_CTX *ctx;
 	const EVP_CIPHER *cipher;
@@ -87,6 +128,10 @@ struct lws_genaes_ctx {
 	enum enum_aes_padding padding;
 	int taglen;
 	char underway;
+#if !defined(LWS_WITH_MBEDTLS) && !defined(LWS_WITH_OPENSSL)
+	unsigned char buf[16]; /* partial block */
+	int buf_len; /* length of partial block */
+#endif
 };
 
 /** lws_genaes_create() - Create genaes AES context
@@ -132,7 +177,7 @@ lws_genaes_destroy(struct lws_genaes_ctx *ctx, unsigned char *tag, size_t tlen);
  * \param len: length of input (which is always length of output)
  * \param out: output plaintext or ciphertext
  * \param iv_or_nonce_ctr_or_data_unit_16: NULL, iv, nonce_ctr16, or data_unit16
- * \param stream_block_16: pointer to 16-byte stream block for CTR mode only
+ * \param stream_block_16: NULL, or 16-byte stream block (CTR), or tag (GCM)
  * \param nc_or_iv_off: NULL or pointer to nc, or iv_off
  * \param taglen: length of tag
  *
@@ -144,15 +189,32 @@ lws_genaes_destroy(struct lws_genaes_ctx *ctx, unsigned char *tag, size_t tlen);
  * stream_block_16	    : NULL NULL NULL   NULL stream NULL NULL   NULL
  * nc_or_iv_off		    : NULL NULL iv_off NULL nc_off NULL iv_off NULL
  *
+ * For CTR, stream_block_16 and nc_or_iv_off may each be NULL.  Then the call
+ * starts on a fresh keystream block from the counter in
+ * iv_or_nonce_ctr_or_data_unit_16, and the rest of its last keystream block
+ * is dropped.  A nonzero *nc_or_iv_off is an offset into stream_block_16, and
+ * is refused without it.  One crypt call per CTR ctx is the use that behaves
+ * the same on every backend: some carry the keystream on in the ctx between
+ * calls, others only through these arguments.
+ *
  * For GCM:
  *
  * iv_or_nonce_ctr_or_data_unit_16 : iv
- * stream_block_16		   : pointer to tag
+ * stream_block_16		   : decrypt: the tag the peer sent, required
+ *				   :   on the first call (taglen bytes);
+ *				   :   encrypt: unused, may be NULL, the tag
+ *				   :   comes out of lws_genaes_destroy()
  * nc_or_iv_off			   : set pointed-to size_t to iv length
  * in				   : first call: additional data, subsequently
  *				   :   input data
  * len				   : first call: add data length, subsequently
  *				   :   input / output length
+ * out				   : first call: NULL, subsequently output data
+ *
+ * The first GCM call is always the additional data pass, even if there is
+ * no additional data (pass in NULL and len 0 then): the payload only goes
+ * in from the second call on.  Pass out as NULL on the first call, some
+ * backends use that to tell the AAD pass apart from a payload one.
  *
  * The length of the optional arg is always 16 if used, regardless of the mode.
  *

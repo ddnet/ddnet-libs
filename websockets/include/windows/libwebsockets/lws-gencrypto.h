@@ -33,7 +33,8 @@ enum lws_gencrypto_kty {
 
 	LWS_GENCRYPTO_KTY_OCT,
 	LWS_GENCRYPTO_KTY_RSA,
-	LWS_GENCRYPTO_KTY_EC
+	LWS_GENCRYPTO_KTY_EC,
+	LWS_GENCRYPTO_KTY_OKP
 };
 
 /*
@@ -86,6 +87,15 @@ enum lws_gencrypto_aes_tok {
 	LWS_GENCRYPTO_AES_KEYEL_COUNT
 };
 
+enum lws_gencrypto_okp_tok {
+	LWS_GENCRYPTO_OKP_KEYEL_CRV,
+	LWS_GENCRYPTO_OKP_KEYEL_X,
+	/* note... same offset as RSA D */
+	LWS_GENCRYPTO_OKP_KEYEL_D = LWS_GENCRYPTO_RSA_KEYEL_D,
+
+	LWS_GENCRYPTO_OKP_KEYEL_COUNT
+};
+
 /* largest number of key elements for any algorithm */
 #define LWS_GENCRYPTO_MAX_KEYEL_COUNT LWS_GENCRYPTO_RSA_KEYEL_COUNT
 
@@ -127,7 +137,7 @@ lws_base64_size(int bytes);
 /**
  * lws_gencrypto_padded_length() - returns PKCS#5/#7 padded length
  *
- * @param blocksize - blocksize to pad to
+ * @param block_size - blocksize to pad to
  * @param len - Length of input to pad
  *
  * Returns the length of a buffer originally of size len after PKCS#5 or PKCS#7

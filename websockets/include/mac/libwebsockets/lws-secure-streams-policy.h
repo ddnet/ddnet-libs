@@ -51,32 +51,6 @@ typedef int (*plugin_auth_status_cb)(struct lws_ss_handle *ss, int status);
  * has the LWSSSPOLF_NAILED_UP flag.
  */
 
-#if defined(LWS_WITH_SSPLUGINS)
-typedef struct lws_ss_plugin {
-	struct lws_ss_plugin	*next;
-	const char		*name;	/**< auth plugin name */
-	size_t			alloc;	/**< size of private allocation */
-
-	int			(*create)(struct lws_ss_handle *ss, void *info,
-					  plugin_auth_status_cb status);
-				/**< called when the auth plugin is instantiated
-				     and bound to the secure stream.  status is
-				     called back with advisory information about
-				     the authenticated stream state as it
-				     proceeds */
-	int			(*destroy)(struct lws_ss_handle *ss);
-				/**< called when the related secure stream is
-				     being destroyed, and anything the auth
-				     plugin is doing should also be destroyed */
-	int			(*munge)(struct lws_ss_handle *ss, char *path,
-					 size_t path_len);
-				/**< if the plugin needs to munge transactions
-				     that have metadata outside the payload (eg,
-				     add http headers) this callback will give
-				     it the opportunity to do so */
-} lws_ss_plugin_t;
-#endif
-
 /* the public, const metrics policy definition */
 
 typedef struct lws_metric_policy {
@@ -120,7 +94,9 @@ enum {
 	LWSSSPOLF_AUTH_BEARER					= (1 << 6),
 	/**< for http, use lws_system auth token 0 in authentication: bearer */
 	LWSSSPOLF_HTTP_NO_CONTENT_LENGTH			= (1 << 7),
-	/**< don't add any content length even if we have it */
+	/**< don't add any content length even if we have it: over h1 the
+	 * body then goes with "Transfer-Encoding: chunked" instead, since a
+	 * request body with neither header has no end the server can know */
 	LWSSSPOLF_QUIRK_NGHTTP2_END_STREAM			= (1 << 8),
 	/**< set the client flag LCCSCF_H2_QUIRK_NGHTTP2_END_STREAM */
 	LWSSSPOLF_H2_QUIRK_OVERFLOWS_TXCR			= (1 << 9),
@@ -178,6 +154,7 @@ typedef struct lws_ss_trust_store {
 enum {
 	LWSSSP_H1,
 	LWSSSP_H2,
+	LWSSSP_H3,
 	LWSSSP_WS,
 	LWSSSP_MQTT,
 	LWSSSP_RAW,
@@ -208,6 +185,11 @@ typedef struct lws_ss_metadata {
 	uint8_t			name_on_lws_heap:1;  /* proxy metatadata does this */
 #endif
 	uint8_t			value_on_lws_heap:1; /* proxy + rx metadata does this */
+	uint8_t			value_from_outside:1;
+	/**< the value came from outside the process: an ss proxy client set
+	 * it, or it was captured from a response header.  It is used as
+	 * normal, except it may not make a ${} endpoint a file:// url or a
+	 * '+' unix socket address.  Setting it from the app clears it. */
 #if defined(LWS_WITH_SECURE_STREAMS_PROXY_API)
 	uint8_t			pending_onward:1;
 #endif
@@ -260,11 +242,15 @@ typedef struct lws_ss_policy {
 	const lws_metric_policy_t *metrics; /* linked-list of metric policies */
 	const lws_ss_auth_t	*auth; /* NULL or auth object we bind to */
 
+#if defined(LWS_WITH_SERVER)
+	const struct lws_protocol_vhost_options *pvo;
+#endif
+
 	/* protocol-specific connection policy details */
 
 	union {
 
-#if defined(LWS_ROLE_H1) || defined(LWS_ROLE_H2) || defined(LWS_ROLE_WS)
+#if defined(LWS_ROLE_H1) || defined(LWS_ROLE_H2) || defined(LWS_ROLE_WS) || defined(LWS_ROLE_H3)
 
 		/* details for http-related protocols... */
 
@@ -281,6 +267,10 @@ typedef struct lws_ss_policy {
 
 			const char	*blob_header[_LWSSS_HBI_COUNT];
 			const char	*auth_preamble;
+			const char	*redirect_creds_to;
+			/**< NULL, or comma-separated hosts a redirect may
+			 * take the stream's credentials to, as well as the
+			 * stream's own host, with their subdomains */
 
 			const lws_ss_http_respmap_t *respmap;
 
@@ -289,6 +279,8 @@ typedef struct lws_ss_policy {
 //				} h1;
 //				struct { /* LWSSSP_H2 */
 //				} h2;
+//				struct { /* LWSSSP_H3 */
+//				} h3;
 				struct { /* LWSSSP_WS */
 					const char	*subprotocol;
 					uint8_t		binary;
@@ -332,12 +324,6 @@ typedef struct lws_ss_policy {
 		/* details for non-http related protocols... */
 	} u;
 
-#if defined(LWS_WITH_SSPLUGINS)
-	const
-	struct lws_ss_plugin	*plugins[2]; /**< NULL or auth plugin */
-	const void		*plugins_info[2];   /**< plugin-specific data */
-#endif
-
 #if defined(LWS_WITH_SECURE_STREAMS_AUTH_SIGV4)
 	/* directly point to the metadata name, no need to expand */
 	const char *aws_region;
@@ -363,6 +349,9 @@ typedef struct lws_ss_policy {
 
 	const lws_retry_bo_t	*retry_bo;   /**< retry policy to use */
 
+	int32_t			txc;
+	int32_t			txc_peer;
+
 	uint32_t		proxy_buflen; /**< max dsh alloc for proxy */
 	uint32_t		proxy_buflen_rxflow_on_above;
 	uint32_t		proxy_buflen_rxflow_off_below;
@@ -370,7 +359,6 @@ typedef struct lws_ss_policy {
 	uint32_t		client_buflen; /**< max dsh alloc for client */
 	uint32_t		client_buflen_rxflow_on_above;
 	uint32_t		client_buflen_rxflow_off_below;
-
 
 	uint32_t		timeout_ms;  /**< default message response
 					      * timeout in ms */
